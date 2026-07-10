@@ -23,7 +23,9 @@ import (
 	kubeletpodresourcesv1 "k8s.io/kubelet/pkg/apis/podresources/v1"
 	"k8s.io/utils/cpuset"
 
+	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
 	mocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/mocks/k8s.io/kubelet/pkg/apis/podresources/v1"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 )
 
 func TestAlignCPUAffinity(t *testing.T) {
@@ -120,7 +122,6 @@ func TestAlignCPUAffinity(t *testing.T) {
 				expectedCPUs, err = convertUnixCPUSetToK8sCPUSet(pidSelfCPUs)
 				assert.NoError(t, err)
 				expectedUnixCPUSet = pidSelfCPUs
-
 			}
 			klog.Infof("Test CPU Affinity %s", expectedCPUs)
 
@@ -365,6 +366,7 @@ func mockOvsVSwitchdProcess(t *testing.T) (int, func()) {
 	}
 }
 
+
 func setTickDuration(d time.Duration) func() {
 	previousValue := tickDuration
 	tickDuration = d
@@ -435,6 +437,7 @@ func assertPIDHasSchedAffinity(t *testing.T, pid int, expectedCPUSet unix.CPUSet
 		}, time.Second, 10*time.Millisecond, "task[%d] of process[%d]  Expected CPUSet %0x != Actual CPUSet %0x", task, pid, expectedCPUSet, actual)
 	}
 }
+
 
 func assertNeverPIDHasSchedAffinity(t *testing.T, pid int, targetCPUSet unix.CPUSet) {
 	t.Helper()
@@ -516,5 +519,131 @@ func buildListPodResourcesResponse(usedCPUs [][]int64) *kubeletpodresourcesv1.Li
 
 	return &kubeletpodresourcesv1.ListPodResourcesResponse{
 		PodResources: podResources,
+	}
+}
+
+func TestGetPmdCPUs(t *testing.T) {
+	tests := []struct {
+		name            string
+		ovsData         []libovsdbtest.TestData
+		nilClient       bool
+		expectedCPUs    cpuset.CPUSet
+		expectedEnabled bool
+	}{
+		{
+			name:            "nil client returns empty set, not enabled",
+			nilClient:       true,
+			expectedCPUs:    cpuset.New(),
+			expectedEnabled: false,
+		},
+		{
+			name:            "empty OVS table returns empty set, not enabled",
+			ovsData:         []libovsdbtest.TestData{},
+			expectedCPUs:    cpuset.New(),
+			expectedEnabled: false,
+		},
+		{
+			name: "dpdk not initialized returns empty set, not enabled",
+			ovsData: []libovsdbtest.TestData{
+				&vswitchd.OpenvSwitch{UUID: "root-ovs", DpdkInitialized: false,
+					OtherConfig: map[string]string{"pmd-cpu-mask": "0xc"}},
+			},
+			expectedCPUs:    cpuset.New(),
+			expectedEnabled: false,
+		},
+		{
+			name: "dpdk initialized, no pmd-cpu-mask: enabled but empty CPUs",
+			ovsData: []libovsdbtest.TestData{
+				&vswitchd.OpenvSwitch{UUID: "root-ovs", DpdkInitialized: true,
+					OtherConfig: map[string]string{}},
+			},
+			expectedCPUs:    cpuset.New(),
+			expectedEnabled: true,
+		},
+		{
+			name: "dpdk initialized, empty pmd-cpu-mask: enabled but empty CPUs",
+			ovsData: []libovsdbtest.TestData{
+				&vswitchd.OpenvSwitch{UUID: "root-ovs", DpdkInitialized: true,
+					OtherConfig: map[string]string{"pmd-cpu-mask": ""}},
+			},
+			expectedCPUs:    cpuset.New(),
+			expectedEnabled: true,
+		},
+		{
+			name: "dpdk initialized, valid mask 0xc: enabled, CPUs 2 and 3",
+			ovsData: []libovsdbtest.TestData{
+				&vswitchd.OpenvSwitch{UUID: "root-ovs", DpdkInitialized: true,
+					OtherConfig: map[string]string{"pmd-cpu-mask": "0xc"}},
+			},
+			expectedCPUs:    cpuset.New(2, 3),
+			expectedEnabled: true,
+		},
+		{
+			name: "dpdk initialized, invalid mask: enabled but empty CPUs",
+			ovsData: []libovsdbtest.TestData{
+				&vswitchd.OpenvSwitch{UUID: "root-ovs", DpdkInitialized: true,
+					OtherConfig: map[string]string{"pmd-cpu-mask": "xyz"}},
+			},
+			expectedCPUs:    cpuset.New(),
+			expectedEnabled: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.nilClient {
+				cpus, enabled := getPmdCPUs(nil)
+				assert.Equal(t, tt.expectedCPUs, cpus)
+				assert.Equal(t, tt.expectedEnabled, enabled)
+				return
+			}
+			ovsClient, testCtx, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
+				OVSData: tt.ovsData,
+			})
+			require.NoError(t, err)
+			defer testCtx.Cleanup()
+
+			cpus, enabled := getPmdCPUs(ovsClient)
+			assert.Equal(t, tt.expectedCPUs, cpus)
+			assert.Equal(t, tt.expectedEnabled, enabled)
+		})
+	}
+}
+
+func TestParsePmdCpuMask(t *testing.T) {
+	tests := []struct {
+		name        string
+		mask        string
+		expected    []int
+		expectError bool
+	}{
+		{name: "hex with 0x prefix", mask: "0xc", expected: []int{2, 3}},
+		{name: "hex with 0X prefix", mask: "0XC", expected: []int{2, 3}},
+		{name: "bare hex lowercase", mask: "c", expected: []int{2, 3}},
+		{name: "bare hex uppercase", mask: "C", expected: []int{2, 3}},
+		{name: "single bit", mask: "0x1", expected: []int{0}},
+		{name: "multiple bits", mask: "0x6", expected: []int{1, 2}},
+		{name: "all low byte", mask: "0xff", expected: []int{0, 1, 2, 3, 4, 5, 6, 7}},
+		{name: "zero", mask: "0x0", expected: []int{}},
+		{name: "leading zeros", mask: "0x0000000000000006", expected: []int{1, 2}},
+		{name: "empty string", mask: "", expected: []int{}},
+		{name: "whitespace only", mask: "  ", expected: []int{}},
+		{name: "with whitespace", mask: " 0xc ", expected: []int{2, 3}},
+		{name: "invalid", mask: "xyz", expectError: true},
+		{name: "CPU 64 only", mask: "0x10000000000000000", expected: []int{64}},
+		{name: "CPUs spanning 64-bit boundary", mask: "0x10000000000000003", expected: []int{0, 1, 64}},
+		{name: "CPU 128 only", mask: "0x100000000000000000000000000000000", expected: []int{128}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := parsePmdCpuMask(tt.mask)
+			if tt.expectError {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, cpuset.New(tt.expected...), result)
+		})
 	}
 }
